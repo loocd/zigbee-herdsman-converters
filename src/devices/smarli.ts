@@ -30,7 +30,14 @@ const fzLocal = {
             const timer = setTimeout(() => {
                 globalStore.clearValue(msg.device, "cover_lifting");
                 publish({moving: "STOP"});
-            }, 3 * 1000).unref(); // 3 seconds of dealay because reports are sometimes delayed by up to 2.1 seconds in testing. This is to make sure we don't report STOP while it is still moving with delayed reports.
+            // 3 seconds of delay because reports are sometimes delayed by up to 2.3 seconds in testing.
+            // This is to make sure we don't report STOP while it is still moving with delayed reports
+            //  A larger delay risks exceeding the 5 second marker in HA, which is how long a cover can
+            // be moving before HA considers it stopped. This is a compromise to make sure we don't report
+            // STOP while it is still moving with delayed reports, but also not exceed the 5 second marker
+            // in HA remembers who sent a command - this could cause issues for users in automations,
+            // when different actions should be taken based on who triggered the move.
+            }, 3 * 1000).unref(); 
             globalStore.putValue(msg.device, "cover_moving_timer", timer);
 
             if (lift !== 0) return {moving: lift > 0 ? "UP" : "DOWN"};
