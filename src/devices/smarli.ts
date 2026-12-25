@@ -30,7 +30,7 @@ const fzLocal = {
             const timer = setTimeout(() => {
                 globalStore.clearValue(msg.device, "cover_lifting");
                 publish({moving: "STOP"});
-            }, 3 * 1000).unref();
+            }, 3 * 1000).unref(); // 3 seconds of dealay because reports are sometimes delayed by up to 2.1 seconds in testing. This is to make sure we don't report STOP while it is still moving with delayed reports.
             globalStore.putValue(msg.device, "cover_moving_timer", timer);
 
             if (lift !== 0) return {moving: lift > 0 ? "UP" : "DOWN"};
