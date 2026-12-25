@@ -1,13 +1,83 @@
 import {describe, expect, test, vi} from "vitest";
 import * as fz from "../src/converters/fromZigbee";
+import * as tz from "../src/converters/toZigbee";
 import {findByDevice} from "../src/index";
 import {repInterval} from "../src/lib/constants";
+import type {Numeric} from "../src/lib/exposes";
 import {fromZigbee as lumiFz} from "../src/lib/lumi";
-import {electricityMeter, setupAttributes} from "../src/lib/modernExtend";
+import {binary, co2, electricityMeter, light, numeric, setupAttributes} from "../src/lib/modernExtend";
 import * as philips from "../src/lib/philips";
 import {assertDefinition, mockDevice, reportingItem} from "./utils";
 
 describe("ModernExtend", () => {
+    test("numeric preserves explicit per-endpoint optional values", () => {
+        const extend = numeric({
+            name: "measurement",
+            cluster: "genBasic",
+            attribute: "zclVersion",
+            description: "Measurement",
+            endpointNames: ["first", "second"],
+            valueMin: [10, undefined],
+        });
+
+        expect(extend.exposes?.map((expose) => (expose as Numeric).value_min)).toStrictEqual([10, undefined]);
+    });
+
+    test("numeric broadcasts single optional values to each endpoint", () => {
+        const extend = numeric({
+            name: "measurement",
+            cluster: "genBasic",
+            attribute: "zclVersion",
+            description: "Measurement",
+            endpointNames: ["first", "second"],
+            valueMin: [10],
+        });
+
+        expect(extend.exposes?.map((expose) => (expose as Numeric).value_min)).toStrictEqual([10, 10]);
+    });
+
+    test("numeric rounds scaled values before writing them", async () => {
+        const extend = numeric({
+            name: "occupied_heating_setpoint",
+            cluster: "hvacThermostat",
+            attribute: "occupiedHeatingSetpoint",
+            description: "Heating setpoint",
+            scale: 100,
+        });
+        const device = mockDevice({modelID: "test", endpoints: [{ID: 1, inputClusters: ["hvacThermostat"]}]});
+        const endpoint = device.getEndpoint(1);
+
+        await extend.toZigbee[0].convertSet(endpoint, "occupied_heating_setpoint", 19.9, {device} as never);
+
+        expect(endpoint.write).toHaveBeenCalledWith("hvacThermostat", {occupiedHeatingSetpoint: 1990}, undefined);
+    });
+
+    test("co2 reports whole ppm for a single precision measuredValue", () => {
+        const converter = co2().fromZigbee[0];
+        for (const ppm of [301, 415, 1000, 2500]) {
+            const payload = converter.convert({} as never, {data: {measuredValue: Math.fround(ppm / 1000000)}} as never, () => {}, {}, {} as never);
+            expect(payload).toStrictEqual({co2: ppm});
+        }
+    });
+
+    test("binary preserves explicit per-endpoint optional values", () => {
+        const extend = binary({
+            name: "state",
+            cluster: "genBasic",
+            attribute: "zclVersion",
+            valueOn: [true, 1],
+            valueOff: [false, 0],
+            description: ["First endpoint", "Second endpoint"],
+            endpointName: ["first", "second"],
+            label: ["First", undefined],
+            homeassistant: [{name: "First"}, undefined],
+        });
+
+        expect(extend.exposes?.map((expose) => expose.description)).toStrictEqual(["First endpoint", "Second endpoint"]);
+        expect(extend.exposes?.map((expose) => expose.label)).toStrictEqual(["First", "State"]);
+        expect(extend.exposes?.map((expose) => expose.homeassistant)).toStrictEqual([{name: "First"}, undefined]);
+    });
+
     test("light({turnsOffAtBrightness1: true})", async () => {
         await assertDefinition({
             device: mockDevice({modelID: "FWG125Bulb50AU", endpoints: [{inputClusters: ["genOnOff", "genLevelCtrl"]}]}),
@@ -37,6 +107,11 @@ describe("ModernExtend", () => {
             write: {},
             configureReporting: {},
         });
+    });
+
+    test("light levelConfig includes its toZigbee converter once", () => {
+        const extend = light({levelConfig: {features: ["on_level"]}});
+        expect(extend.toZigbee?.filter((converter) => converter === tz.level_config)).toHaveLength(1);
     });
 
     test("light({colorTemp: {range: undefined}})", async () => {
@@ -70,7 +145,7 @@ describe("ModernExtend", () => {
                 "flash",
                 "power_on_behavior",
             ],
-            exposes: ["effect", "light(state,brightness,color_temp,color_temp_startup)", "power_on_behavior"],
+            exposes: ["effect", "light(state,brightness,color_temp,color_temp_startup,level_config)", "power_on_behavior"],
             bind: {},
             read: {
                 1: [
@@ -83,11 +158,11 @@ describe("ModernExtend", () => {
         });
     });
 
-    test('light({color: {modes: ["xy", "hs"], applyRedFix: true}, colorTemp: {range: [153, 555], startup: false}, turnsOffAtBrightness1: true}', async () => {
+    test('light({color: {modes: ["xy", "hs"], applyRedFix: true}, colorTemp: {range: [153, 555], startup: false}, turnsOffAtBrightness1: true, powerOnBehavior: false}', async () => {
         await assertDefinition({
             device: mockDevice({modelID: "OPL 130 C", endpoints: [{inputClusters: ["genOnOff", "genLevelCtrl", "lightingColorCtrl"]}]}),
             meta: {applyRedFix: true, supportsHueAndSaturation: true, turnsOffAtBrightness1: true},
-            fromZigbee: [fz.on_off, fz.brightness, fz.level_config, fz.color_colortemp, fz.power_on_behavior],
+            fromZigbee: [fz.on_off, fz.brightness, fz.level_config, fz.color_colortemp],
             toZigbee: [
                 "state",
                 "brightness",
@@ -116,9 +191,8 @@ describe("ModernExtend", () => {
                 "effect",
                 "alert",
                 "flash",
-                "power_on_behavior",
             ],
-            exposes: ["effect", "light(state,brightness,color_temp,color_xy,color_hs)", "power_on_behavior"],
+            exposes: ["effect", "light(state,brightness,color_temp,color_xy,color_hs,level_config)"],
             bind: {},
             read: {
                 1: [
@@ -167,7 +241,7 @@ describe("ModernExtend", () => {
                 "flash",
                 "power_on_behavior",
             ],
-            exposes: ["effect", "light(state,brightness,color_temp,color_temp_startup,color_xy)", "power_on_behavior"],
+            exposes: ["effect", "light(state,brightness,color_temp,color_temp_startup,color_xy,level_config)", "power_on_behavior"],
             bind: {},
             read: {
                 1: [
@@ -283,6 +357,7 @@ describe("ModernExtend", () => {
                 "gradient_scene",
                 "gradient",
                 "gradient_style",
+                "identify",
             ],
             exposes: [
                 "effect",
@@ -293,7 +368,8 @@ describe("ModernExtend", () => {
                 "gradient_scale",
                 "gradient_scene",
                 "gradient_style",
-                "light(state,brightness,color_temp,color_temp_startup,color_xy,color_hs)",
+                "identify",
+                "light(state,brightness,color_temp,color_temp_startup,color_xy,color_hs,level_config)",
 
                 "power_on_behavior",
             ],
@@ -307,6 +383,20 @@ describe("ModernExtend", () => {
             write: {},
             configureReporting: {},
         });
+    });
+
+    test("philips.m.light() for a white-only bulb leaves color keys to a group's color bulbs", () => {
+        const white = philips.m.light().toZigbee ?? [];
+        const color = philips.m.light({colorTemp: {range: [153, 500]}, color: true}).toZigbee ?? [];
+        const whiteKeys = white.flatMap((c) => c.key);
+        expect(whiteKeys).toEqual(expect.arrayContaining(["state", "brightness", "brightness_percent", "transition"]));
+        for (const key of ["color", "color_temp", "color_temp_percent"]) {
+            expect(whiteKeys).not.toContain(key);
+            // Zigbee2MQTT picks a group's converter for a key from its members' converters in
+            // member order, so with the white bulb first the color bulb's must be the one found.
+            const found = [...white, ...color].find((c) => c.key.includes(key));
+            expect(color).toContain(found);
+        }
     });
 
     test(`ledvanceLight({configureReporting: true, endpoints: {'l1': 10, 'l2': 11, 's1': 25}, ota: true})`, async () => {
@@ -435,7 +525,17 @@ describe("ModernExtend", () => {
                 expect.objectContaining({cluster: "manuSpecificLumi"}),
             ],
             toZigbee: ["air_quality", "voc", "temperature", "humidity", "display_unit"],
-            exposes: ["air_quality", "battery", "device_temperature", "display_unit", "humidity", "temperature", "voc", "voltage"],
+            exposes: [
+                "air_quality",
+                "battery",
+                "device_temperature",
+                "display_unit",
+                "humidity",
+                "power_outage_count",
+                "temperature",
+                "voc",
+                "voltage",
+            ],
             bind: {
                 1: ["genPowerCfg", "genAnalogInput", "msTemperatureMeasurement", "msRelativeHumidity"],
             },
@@ -538,5 +638,50 @@ describe("ModernExtend", () => {
 
         expect(childLock).toStrictEqual([{child_lock: "UNLOCK"}]);
         expect(ledEnable).toStrictEqual([{led_enable: "TRUE"}]);
+    });
+
+    test("pollControl sets intervals on configure and on device announce", async () => {
+        const device = mockDevice(
+            {modelID: "XHS2-SE", endpoints: [{ID: 1, inputClusters: ["genPowerCfg", "genPollCtrl", "msTemperatureMeasurement", "ssIasZone"]}]},
+            "EndDevice",
+        );
+        const endpoint = device.getEndpoint(1);
+        const definition = await findByDevice(device);
+        const expectIntervalsSet = () => {
+            expect(endpoint.command).toHaveBeenCalledWith("genPollCtrl", "setLongPollInterval", {newLongPollInterval: 24});
+            expect(endpoint.write).toHaveBeenCalledWith("genPollCtrl", {checkinInterval: 13200});
+        };
+
+        await definition.configure?.(device, endpoint, definition);
+        expectIntervalsSet();
+
+        vi.mocked(endpoint.command).mockClear();
+        vi.mocked(endpoint.write).mockClear();
+        await definition.onEvent?.({type: "deviceAnnounce", data: {device, deviceExposesChanged: () => {}, state: {}, options: {}}});
+        expectIntervalsSet();
+    });
+
+    test("SR-ZG9001K8-DIM configures multi-endpoint bindings without throwing", async () => {
+        const device = mockDevice({
+            modelID: "ZG2833K8_EU05",
+            endpoints: [
+                {ID: 1, inputClusters: ["genPowerCfg"], outputClusters: ["genOnOff", "genLevelCtrl"]},
+                {ID: 2, outputClusters: ["genOnOff", "genLevelCtrl"]},
+                {ID: 3, outputClusters: ["genOnOff", "genLevelCtrl"]},
+                {ID: 4, outputClusters: ["genOnOff", "genLevelCtrl"]},
+            ],
+        });
+        const coordinator = mockDevice({modelID: "", endpoints: [{}]});
+        const definition = await findByDevice(device);
+
+        expect(definition.endpoint?.(device)).toStrictEqual({"1": 1, "2": 2, "3": 3, "4": 4});
+
+        await definition.configure?.(device, coordinator.endpoints[0], definition);
+
+        for (const id of [1, 2, 3, 4]) {
+            const ep = device.getEndpoint(id);
+            expect(ep.bind).toHaveBeenCalledWith("genOnOff", coordinator.endpoints[0]);
+            expect(ep.bind).toHaveBeenCalledWith("genLevelCtrl", coordinator.endpoints[0]);
+        }
     });
 });

@@ -62,8 +62,8 @@ const bulbOnEvent: OnEvent.Handler = async (event) => {
             await device.endpoints[0].write("lightingColorCtrl", {options: 1});
         }
         const levelConfig = state.level_config as KeyValue;
-        if (levelConfig?.execute_if_off === true) {
-            await device.endpoints[0].write("genLevelCtrl", {options: 1});
+        if (levelConfig?.execute_if_off === true || levelConfig?.dim_to_warm === true) {
+            await device.endpoints[0].write("genLevelCtrl", {options: (levelConfig.execute_if_off ? 1 : 0) | (levelConfig.dim_to_warm ? 2 : 0)});
         }
         if (levelConfig?.on_level !== undefined) {
             const onLevelRaw = levelConfig.on_level;
@@ -81,7 +81,7 @@ const bulbOnEvent: OnEvent.Handler = async (event) => {
     }
 };
 
-export function ikeaLight(args?: Omit<m.LightArgs, "colorTemp"> & {colorTemp?: true | {range: Range; viaColor: true}}) {
+export function ikeaLight(args?: Omit<m.LightArgs, "colorTemp"> & {colorTemp?: true | {range: Range; viaColor?: true}}) {
     const colorTemp: {range: Range} = args?.colorTemp ? (args.colorTemp === true ? {range: [250, 454]} : args.colorTemp) : undefined;
     const levelConfig: {features?: LevelConfigFeatures} = args?.levelConfig
         ? args.levelConfig
@@ -495,7 +495,20 @@ export function ikeaAirPurifier(): ModernExtend {
         },
     ];
 
-    return {exposes, fromZigbee, toZigbee, configure, isModernExtend: true};
+    return {
+        exposes,
+        fromZigbee,
+        toZigbee,
+        configure,
+        meta: {
+            overrideHaDiscoveryPayload: (payload) => {
+                if (payload.percentage_command_topic?.endsWith("/set/fan_mode")) {
+                    payload.percentage_value_template = '{% if "fan_speed" in value_json %}{{ value_json["fan_speed"] }}{% endif %}';
+                }
+            },
+        },
+        isModernExtend: true,
+    };
 }
 
 export function ikeaVoc(args?: Partial<m.NumericArgs<"manuSpecificIkeaVocIndexMeasurement", IkeaVocIndexMeasurement>>) {
@@ -1239,5 +1252,41 @@ export const ikeaModernExtend = {
         ];
 
         return result;
+    },
+
+    /**
+     * Remote reads the appVersion from the bound device (coordinator with default bindings) when toggle_hold is triggered.
+     *
+     * Low versions cause it to drop arrow hold/release commands, in favor of repeated arrow click commands.
+     * https://github.com/Koenkk/zigbee2mqtt/issues/32109
+     *
+     * (Presumably old bulbs don't support the continuous cycling commands -> remote keeps backward compatibility)
+     */
+    handleAppVersionReadRequest: (): ModernExtend => {
+        const onEvent: OnEvent.Handler[] = [
+            (event) => {
+                if (event.type === "start") {
+                    event.data.device.customReadResponse = (frame, endpoint) => {
+                        if (
+                            frame.isCluster("genBasic") &&
+                            frame.payload.some((i: {attrId: number}) => i.attrId === Zcl.Clusters.genBasic.attributes.appVersion.ID)
+                        ) {
+                            endpoint.readResponse("genBasic", frame.header.transactionSequenceNumber, {appVersion: 99}).catch((e) => {
+                                logger.warning(`Custom appVersion response failed for '${event.data.device.ieeeAddr}': ${e}`, NS);
+                            });
+
+                            return true;
+                        }
+
+                        return false;
+                    };
+                }
+            },
+        ];
+
+        return {
+            onEvent,
+            isModernExtend: true,
+        };
     },
 };

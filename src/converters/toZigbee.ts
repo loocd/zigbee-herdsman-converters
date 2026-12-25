@@ -29,10 +29,19 @@ export const on_off: Tz.Converter = {
             if (typeof offWaitTime !== "number") {
                 throw new Error("The off_wait_time value must be a number!");
             }
+            // Both are sent in tenths of a second as uint16, where the ZCL spec reserves 0xffff
+            const ontime = Math.round(onTime * 10);
+            const offwaittime = Math.round(offWaitTime * 10);
+            if (!(ontime >= 0 && ontime <= 0xfffe)) {
+                throw new Error(`The on_time value must be between 0 and 6553.4, got '${onTime}'`);
+            }
+            if (!(offwaittime >= 0 && offwaittime <= 0xfffe)) {
+                throw new Error(`The off_wait_time value must be between 0 and 6553.4, got '${offWaitTime}'`);
+            }
             const payload = meta.converterOptions
                 ? // TODO: better typing? currently used in a single place??
                   (meta.converterOptions as TClusterCommandPayload<"genOnOff", "onWithTimedOff">)
-                : {ctrlbits: 0, ontime: Math.round(onTime * 10), offwaittime: Math.round(offWaitTime * 10)};
+                : {ctrlbits: 0, ontime, offwaittime};
             await entity.command("genOnOff", "onWithTimedOff", payload, utils.getOptions(meta.mapped, entity));
         } else {
             await entity.command("genOnOff", state as "toggle" | "off" | "on", {}, utils.getOptions(meta.mapped, entity));
@@ -608,16 +617,6 @@ export const warning: Tz.Converter = {
         );
     },
 };
-export const ias_max_duration: Tz.Converter = {
-    key: ["max_duration"],
-    convertSet: async (entity, key, value, meta) => {
-        await entity.write("ssIasWd", {maxDuration: value as number});
-        return {state: {max_duration: value}};
-    },
-    convertGet: async (entity, key, meta) => {
-        await entity.read("ssIasWd", ["maxDuration"]);
-    },
-};
 export const warning_simple: Tz.Converter = {
     key: ["alarm"],
     convertSet: async (entity, key, value, meta) => {
@@ -856,12 +855,14 @@ export const level_config: Tz.Converter = {
         // options - 8-bit map
         //   bit 0: ExecuteIfOff - when 0, Move commands are ignored if the device is off;
         //          when 1, CurrentLevel can be changed while the device is off.
-        //   bit 1: CoupleColorTempToLevel - when 1, changes to level also change color temperature.
-        //          (What this means is not defined, but it's most likely to be "dim to warm".)
-        if (value.execute_if_off != null) {
-            const executeIfOffValue = !!value.execute_if_off;
-            await entity.write("genLevelCtrl", {options: executeIfOffValue ? 1 : 0}, utils.getOptions(meta.mapped, entity));
-            Object.assign(state, {execute_if_off: executeIfOffValue});
+        //   bit 1: CoupleColorTempToLevel - when 1, changes to level also change color temperature ("dim to warm").
+        if (value.execute_if_off != null || value.dim_to_warm != null) {
+            // Write both bits, a bit not in the payload keeps its value from the state
+            const current = (meta.state.level_config ?? {}) as KeyValueAny;
+            const executeIfOff = !!(value.execute_if_off ?? current.execute_if_off);
+            const dimToWarm = !!(value.dim_to_warm ?? current.dim_to_warm);
+            await entity.write("genLevelCtrl", {options: (executeIfOff ? 1 : 0) | (dimToWarm ? 2 : 0)}, utils.getOptions(meta.mapped, entity));
+            Object.assign(state, {execute_if_off: executeIfOff, dim_to_warm: dimToWarm});
         }
 
         if (Object.keys(state).length > 0) {
@@ -879,8 +880,10 @@ export const level_config: Tz.Converter = {
         ] as const) {
             try {
                 await entity.read("genLevelCtrl", [attribute]);
-            } catch {
-                // continue regardless of error, all these are optional in ZCL
+            } catch (error) {
+                // all these are optional in ZCL, so a failed read is not fatal; log at debug so a
+                // missing sub-field (e.g. on_off_transition_time / execute_if_off) is diagnosable
+                logger.debug(`Failed to read '${attribute}' from genLevelCtrl: ${error}`, NS);
             }
         }
     },
@@ -1390,7 +1393,13 @@ export const light_onoff_brightness: Tz.Converter = {
 
             if (typeof meta.state.state === "string" && meta.state.state.toLowerCase() !== targetState) {
                 if (targetState === "on") {
-                    const payload = {level: Number(brightness), transtime: transition.time, ...optionalParams};
+                    // Set ExecuteIfOff, otherwise the level is ignored as the device is still off
+                    // https://github.com/Koenkk/zigbee2mqtt/issues/34001
+                    const payload = {
+                        level: Number(brightness),
+                        transtime: transition.time,
+                        ...(optionalParams && {optionsMask: 1, optionsOverride: 1}),
+                    };
                     await entity.command("genLevelCtrl", "moveToLevel", payload, utils.getOptions(meta.mapped, entity));
                 }
                 await on_off.convertSet(entity, "state", state, meta);
@@ -2030,7 +2039,9 @@ export const thermostat_max_cool_setpoint_limit: Tz.Converter = {
 export const thermostat_ac_louver_position: Tz.Converter = {
     key: ["ac_louver_position"],
     convertSet: async (entity, key, value, meta) => {
-        let acLouverPosition = utils.getKey(constants.thermostatAcLouverPositions, value, undefined, Number);
+        // thermostatAcLouverPositions maps both 0 and 1 to fully_closed so that a reported 0 is still parsed,
+        // but ZCL defines Fully Closed as 0x01 and 0 is not a valid value to write.
+        let acLouverPosition = value === "fully_closed" ? 1 : utils.getKey(constants.thermostatAcLouverPositions, value, undefined, Number);
         if (acLouverPosition === undefined) {
             acLouverPosition = utils.getKey(constants.thermostatAcLouverPositions, value, value as number, Number);
         }
